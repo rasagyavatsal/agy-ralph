@@ -21,3 +21,7 @@ Pass extra Antigravity (`agy`) arguments after `--`:
 ```bash
 ~/projects/agy-ralph/agy-ralph PROMPT.md --max 20 -- --add-dir ../shared --print-timeout 10m
 ```
+
+## License
+
+MIT
