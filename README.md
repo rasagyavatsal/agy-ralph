@@ -13,7 +13,7 @@ Clone the repository, create your `PROMPT.md` file, and run this command in the 
 Example:
 
 ```bash
-~/projects/agy-ralph/agy-ralph PROMPT.md --max 10 --sandbox
+~/projects/agy-ralph/agy-ralph PROMPT.md --max 10 --promise DONE
 ```
 
 Pass extra Antigravity (`agy`) arguments after `--`:

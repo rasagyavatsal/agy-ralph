@@ -1,35 +1,13 @@
-# Ralph Task
+from #56-#65, implement github issues one by one. only one issue will be implemented in each iteration. run `gh issue list` and choose the first issue no. which is not closed.
 
-Implement the requested feature using iterative self-correction.
+these steps to be followed when implementing an issue:
 
-## Task
+1. Run `gh issue view {{issue_number}}` to understand the issue.
+3. use TDD skill.
+4. Implement the changes without making any plan. directly implement it from issue body.
+6. Commit your changes:
+   - Stage all changes: `git add -A`
+   - Commit: `git commit -m "<brief description> (resolves #{{issue_number}})"`
+7. close the issue.
 
-Add input validation to the user creation flow.
-
-## Requirements
-
-- Validate required fields.
-- Add tests for valid and invalid input.
-- Run the relevant test suite.
-- Fix all failures.
-- Update documentation if behavior changes.
-
-## Process
-
-1. Inspect the existing code before changing anything.
-2. Write or update tests first where appropriate.
-3. Implement the smallest useful change.
-4. Run tests.
-5. If tests fail, debug and fix.
-6. If the implementation is incomplete, continue without outputting the promise.
-7. Keep any plan or TODO file updated if one exists.
-
-## Completion Criteria
-
-Only when all requirements are satisfied and tests pass, output exactly:
-
-```xml
-<promise>COMPLETE</promise>
-```
-
-Do not output the promise unless it is genuinely true.
+when issue #65 is closed, output exactly: <promise>task_complete</promise>. Do not output the promise after any other issue closing.
