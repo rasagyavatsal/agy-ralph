@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+
+# agy-ralph: a classic Ralph loop for Google Antigravity CLI.
+# Repeatedly invokes `agy -p` with the same task prompt until the assistant
+# emits a configured completion promise or the maximum iteration count is hit.
+
+set -o pipefail
+
+PROGRAM_NAME="$(basename "$0")"
+
+usage() {
+  cat <<EOF
+Usage:
+  ${PROGRAM_NAME} PROMPT.md [options] [-- extra agy args...]
+
+Options:
+  --promise TEXT          Completion promise text, default: \${PROMISE:-COMPLETE}
+  --max N                Max iterations, default: \${MAX_ITERATIONS:-50}
+  --max-iterations N     Alias for --max
+  --log-dir DIR          Log directory, default: \${LOG_DIR:-.ralph/runs/<timestamp>}
+  --print-timeout VALUE  Convenience option passed to agy --print-timeout
+  --sandbox              Convenience option passed to agy
+  --dangerously-skip-permissions
+                          Convenience option passed to agy
+  -h, --help             Show this help
+
+Environment:
+  PROMISE                 Default completion promise text
+  MAX_ITERATIONS          Default max iteration count
+  LOG_DIR                 Default log directory
+  AGY_BIN                 Antigravity executable, default: agy
+
+Examples:
+  ${PROGRAM_NAME} PROMPT.md
+  ${PROGRAM_NAME} PROMPT.md --max 10
+  ${PROGRAM_NAME} PROMPT.md --promise DONE
+  ${PROGRAM_NAME} PROMPT.md --sandbox
+  ${PROGRAM_NAME} PROMPT.md -- --add-dir ../shared --print-timeout 10m
+
+Notes:
+  Every iteration launches a fresh agy -p process. Resume flags are rejected:
+  --continue, -c, --conversation, --conversation=ID.
+EOF
+}
+
+die() {
+  echo "${PROGRAM_NAME}: $*" >&2
+  exit 2
+}
+
+utc_now() {
+  date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+shell_quote_join() {
+  local out=""
+  local q=""
+  local arg
+
+  for arg in "$@"; do
+    printf -v q '%q' "$arg"
+    if [[ -n "$out" ]]; then
+      out+=" "
+    fi
+    out+="$q"
+  done
+
+  printf '%s' "$out"
+}
+
+validate_positive_integer() {
+  local name="$1"
+  local value="$2"
+
+  if ! [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
+    die "${name} must be a positive integer, got: ${value}"
+  fi
+}
+
+validate_promise() {
+  local value="$1"
+
+  if [[ -z "$value" ]]; then
+    die "promise text must be non-empty"
+  fi
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+    die "promise text must be single-line"
+  fi
+}
+
+reject_forbidden_agy_args() {
+  local arg
+
+  for arg in "$@"; do
+    case "$arg" in
+      --continue|-c|--continue=*|--conversation|--conversation=*)
+        die "forbidden Antigravity resume flag in pass-through args: ${arg}"
+        ;;
+    esac
+  done
+}
+
+make_default_log_dir() {
+  local base
+  local candidate
+  local suffix
+
+  base=".ralph/runs/$(date -u '+%Y%m%dT%H%M%SZ')"
+  candidate="$base"
+  suffix=1
+
+  while [[ -e "$candidate" ]]; do
+    candidate="${base}-${suffix}"
+    suffix=$((suffix + 1))
+  done
+
+  printf '%s' "$candidate"
+}
+
+append_state() {
+  local key="$1"
+  local value="$2"
+  printf '%s=%s\n' "$key" "$value" >> "$STATE_FILE"
+}
+
+redacted_command_display() {
+  local agy_bin_q
+  local agy_args_q
+  local prompt_placeholder_q
+
+  printf -v agy_bin_q '%q' "$AGY_BIN_VALUE"
+  printf -v prompt_placeholder_q '%q' '[assembled prompt omitted]'
+  agy_args_q="$(shell_quote_join "${AGY_ARGS[@]}")"
+
+  if [[ -n "$agy_args_q" ]]; then
+    printf '%s -p %s %s' "$agy_bin_q" "$prompt_placeholder_q" "$agy_args_q"
+  else
+    printf '%s -p %s' "$agy_bin_q" "$prompt_placeholder_q"
+  fi
+}
+
+write_iteration_log() {
+  local iteration="$1"
+  local started_at="$2"
+  local ended_at="$3"
+  local status="$4"
+  local output_file="$5"
+  local log_file="$6"
+
+  {
+    printf 'iteration=%s\n' "$iteration"
+    printf 'started_at=%s\n' "$started_at"
+    printf 'ended_at=%s\n' "$ended_at"
+    printf 'command=%s\n' "$(redacted_command_display)"
+    if [[ "$status" -ne 0 ]]; then
+      printf 'exit_status=%s\n' "$status"
+    fi
+    printf '\n--- antigravity-output ---\n'
+    cat "$output_file"
+    printf '\n--- end-antigravity-output ---\n'
+  } > "$log_file"
+}
+
+assemble_prompt() {
+  local iteration="$1"
+
+  printf '%s\n\n' "$PROMPT_TEXT"
+  cat <<EOF
+Ralph iteration: ${iteration}/${MAX_ITERATIONS_VALUE}
+
+Only when the task is genuinely complete, output exactly:
+${PROMISE_TAG}
+
+Do not output this promise unless it is completely and unequivocally true.
+If the task is not complete, continue working, update files/plans as needed,
+and do not include the promise tag.
+EOF
+}
+
+on_interrupt() {
+  trap - INT TERM
+  if [[ -n "${STATE_FILE:-}" && -f "${STATE_FILE}" ]]; then
+    append_state stopped_at "$(utc_now)"
+    append_state stop_reason interrupted
+  fi
+  echo "Interrupted. Ralph state saved to ${STATE_FILE:-<not initialized>}" >&2
+  exit 130
+}
+
+PROMISE_VALUE="${PROMISE-COMPLETE}"
+MAX_ITERATIONS_VALUE="${MAX_ITERATIONS-50}"
+LOG_DIR_VALUE="${LOG_DIR-}"
+AGY_BIN_VALUE="${AGY_BIN-agy}"
+PROMPT_FILE=""
+WRAPPER_AGY_ARGS=()
+PASS_THROUGH_AGY_ARGS=()
+AGY_ARGS=()
+STATE_FILE=""
+PROMPT_TEXT=""
+PROMISE_TAG=""
+
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 2
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        PASS_THROUGH_AGY_ARGS+=("$1")
+        shift
+      done
+      break
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --promise)
+      if [[ $# -lt 2 ]]; then
+        die "--promise requires a value"
+      fi
+      PROMISE_VALUE="$2"
+      shift 2
+      ;;
+    --promise=*)
+      PROMISE_VALUE="${1#--promise=}"
+      shift
+      ;;
+    --max|--max-iterations)
+      if [[ $# -lt 2 ]]; then
+        die "$1 requires a value"
+      fi
+      MAX_ITERATIONS_VALUE="$2"
+      shift 2
+      ;;
+    --max=*|--max-iterations=*)
+      MAX_ITERATIONS_VALUE="${1#*=}"
+      shift
+      ;;
+    --log-dir)
+      if [[ $# -lt 2 ]]; then
+        die "--log-dir requires a value"
+      fi
+      LOG_DIR_VALUE="$2"
+      shift 2
+      ;;
+    --log-dir=*)
+      LOG_DIR_VALUE="${1#--log-dir=}"
+      shift
+      ;;
+    --print-timeout)
+      if [[ $# -lt 2 ]]; then
+        die "--print-timeout requires a value"
+      fi
+      WRAPPER_AGY_ARGS+=("--print-timeout" "$2")
+      shift 2
+      ;;
+    --print-timeout=*)
+      WRAPPER_AGY_ARGS+=("--print-timeout" "${1#--print-timeout=}")
+      shift
+      ;;
+    --sandbox|--dangerously-skip-permissions)
+      WRAPPER_AGY_ARGS+=("$1")
+      shift
+      ;;
+    --continue|-c|--continue=*|--conversation|--conversation=*)
+      die "forbidden Antigravity resume flag: $1"
+      ;;
+    -*)
+      die "unknown option: $1 (put Antigravity pass-through args after --)"
+      ;;
+    *)
+      if [[ -n "$PROMPT_FILE" ]]; then
+        die "unexpected extra positional argument: $1"
+      fi
+      PROMPT_FILE="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$PROMPT_FILE" ]]; then
+  die "missing prompt file"
+fi
+if [[ ! -f "$PROMPT_FILE" ]]; then
+  die "prompt file not found: ${PROMPT_FILE}"
+fi
+if [[ ! -r "$PROMPT_FILE" ]]; then
+  die "prompt file is not readable: ${PROMPT_FILE}"
+fi
+if [[ -z "$AGY_BIN_VALUE" ]]; then
+  die "AGY_BIN must be non-empty"
+fi
+
+validate_positive_integer "max iterations" "$MAX_ITERATIONS_VALUE"
+validate_promise "$PROMISE_VALUE"
+
+AGY_ARGS=("${WRAPPER_AGY_ARGS[@]}" "${PASS_THROUGH_AGY_ARGS[@]}")
+reject_forbidden_agy_args "${AGY_ARGS[@]}"
+
+PROMISE_TAG="<promise>${PROMISE_VALUE}</promise>"
+PROMPT_TEXT="$(< "$PROMPT_FILE")"
+
+if [[ -z "$LOG_DIR_VALUE" ]]; then
+  LOG_DIR_VALUE="$(make_default_log_dir)"
+fi
+
+mkdir -p "$LOG_DIR_VALUE" || die "failed to create log directory: ${LOG_DIR_VALUE}"
+STATE_FILE="${LOG_DIR_VALUE}/state.txt"
+if [[ -e "$STATE_FILE" ]]; then
+  die "state file already exists: ${STATE_FILE}"
+fi
+
+touch "$STATE_FILE" || die "failed to write state file: ${STATE_FILE}"
+
+trap on_interrupt INT TERM
+
+{
+  printf 'prompt_file=%s\n' "$PROMPT_FILE"
+  printf 'promise=%s\n' "$PROMISE_VALUE"
+  printf 'promise_tag=%s\n' "$PROMISE_TAG"
+  printf 'max_iterations=%s\n' "$MAX_ITERATIONS_VALUE"
+  printf 'log_dir=%s\n' "$LOG_DIR_VALUE"
+  printf 'started_at=%s\n' "$(utc_now)"
+  printf 'agy_bin=%s\n' "$AGY_BIN_VALUE"
+  printf 'agy_args=%s\n' "$(shell_quote_join "${AGY_ARGS[@]}")"
+} > "$STATE_FILE"
+
+echo "Ralph run started. Logs: ${LOG_DIR_VALUE}" >&2
+
+iteration=1
+while [[ "$iteration" -le "$MAX_ITERATIONS_VALUE" ]]; do
+  iteration_started_at="$(utc_now)"
+  iteration_log="${LOG_DIR_VALUE}/iteration-${iteration}.log"
+  iteration_output="${LOG_DIR_VALUE}/.iteration-${iteration}.output"
+  assembled_prompt="$(assemble_prompt "$iteration")"
+
+  echo "Ralph iteration ${iteration}/${MAX_ITERATIONS_VALUE}" >&2
+
+  status=0
+  "$AGY_BIN_VALUE" -p "$assembled_prompt" "${AGY_ARGS[@]}" > "$iteration_output" 2>&1 || status=$?
+
+  iteration_ended_at="$(utc_now)"
+  promise_found=0
+  if grep -Fq -- "$PROMISE_TAG" "$iteration_output"; then
+    promise_found=1
+  fi
+
+  write_iteration_log "$iteration" "$iteration_started_at" "$iteration_ended_at" "$status" "$iteration_output" "$iteration_log"
+  rm -f "$iteration_output"
+
+  if [[ "$status" -ne 0 ]]; then
+    append_state stopped_at "$(utc_now)"
+    append_state stop_reason "agy_exit_${status}"
+    echo "Antigravity exited with status ${status}. See ${iteration_log}" >&2
+    exit "$status"
+  fi
+
+  if [[ "$promise_found" -eq 1 ]]; then
+    append_state completed_at "$(utc_now)"
+    append_state completed_iteration "$iteration"
+    append_state stopped_at "$(utc_now)"
+    append_state stop_reason complete
+    echo "Completion promise found on iteration ${iteration}." >&2
+    exit 0
+  fi
+
+  iteration=$((iteration + 1))
+done
+
+append_state stopped_at "$(utc_now)"
+append_state stop_reason max_iterations
+echo "Max iterations reached without completion promise. Logs: ${LOG_DIR_VALUE}" >&2
+exit 1
